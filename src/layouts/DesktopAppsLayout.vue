@@ -22,11 +22,19 @@ const desktopEntities = computed(() => {
 })
 
 // --- Grid configuration ---
-// Icons are placed on a virtual grid. Each cell is CELL_SIZE x CELL_SIZE pixels.
+// Icons are placed on a virtual grid. Each cell is cellWidth x cellHeight pixels.
 // The grid origin (col=1, row=1) is offset from the top-left by GRID_OFFSET_X / GRID_OFFSET_Y.
-const CELL_SIZE = 100 // px per grid cell (width and height)
-const GRID_OFFSET_X = 20 // px from left edge to col-1 center
-const GRID_OFFSET_Y = 20 // px from top edge to row-1 center
+// Cells are MAX_CELL_SIZE on large screens and shrink (down to MIN_CELL_*) so the whole
+// layout fits on smaller viewports (e.g. 13" laptops). Anything that still doesn't fit
+// is clamped to the visible desktop area.
+const MAX_CELL_SIZE = 100 // px per grid cell on large screens
+const MIN_CELL_WIDTH = 80 // never narrower than an icon
+const MIN_CELL_HEIGHT = 75 // never shorter than a single-line icon
+const GRID_OFFSET_X = 20 // px from left edge to col-1
+const GRID_OFFSET_Y = 20 // px from top edge to row-1
+const TASKBAR_HEIGHT = 32
+const ICON_WIDTH = 80
+const ICON_HEIGHT = 75
 
 // --- Static desktop image (non-interactive, spans 2x2 grid cells) ---
 const DESKTOP_IMAGE = {
@@ -37,33 +45,89 @@ const DESKTOP_IMAGE = {
   spanRows: 2
 }
 
-const desktopImageStyle = (() => {
-  const px = {
-    left: GRID_OFFSET_X + (DESKTOP_IMAGE.col - 1) * CELL_SIZE,
-    top: GRID_OFFSET_Y + (DESKTOP_IMAGE.row - 1) * CELL_SIZE
-  }
+// --- Viewport tracking ---
+const viewportWidth = ref(window.innerWidth)
+const viewportHeight = ref(window.innerHeight)
+const desktopHeight = computed(() => viewportHeight.value - TASKBAR_HEIGHT)
+
+const onResize = () => {
+  viewportWidth.value = window.innerWidth
+  viewportHeight.value = window.innerHeight
+}
+window.addEventListener('resize', onResize)
+
+// Largest cell size (<= MAX_CELL_SIZE) such that an item whose last cell starts at
+// `cellsBefore` cells from the origin and extends `extraPx` beyond that still fits.
+const fitCellSize = (available, offset, cellsBefore, extraPx, minSize) => {
+  if (cellsBefore <= 0) return MAX_CELL_SIZE
+  const size = Math.floor((available - offset - extraPx) / cellsBefore)
+  return Math.max(minSize, Math.min(MAX_CELL_SIZE, size))
+}
+
+const cellWidth = computed(() => {
+  const maxIconCol = Math.max(1, ...Object.values(iconGridPos).map((p) => p.col))
+  return Math.min(
+    fitCellSize(viewportWidth.value, GRID_OFFSET_X, maxIconCol - 1, ICON_WIDTH, MIN_CELL_WIDTH),
+    fitCellSize(viewportWidth.value, GRID_OFFSET_X, DESKTOP_IMAGE.col - 1 + DESKTOP_IMAGE.spanCols, 0, MIN_CELL_WIDTH)
+  )
+})
+
+const cellHeight = computed(() => {
+  const maxIconRow = Math.max(1, ...Object.values(iconGridPos).map((p) => p.row))
+  return Math.min(
+    fitCellSize(desktopHeight.value, GRID_OFFSET_Y, maxIconRow - 1, ICON_HEIGHT, MIN_CELL_HEIGHT),
+    fitCellSize(desktopHeight.value, GRID_OFFSET_Y, DESKTOP_IMAGE.row - 1 + DESKTOP_IMAGE.spanRows, 0, MIN_CELL_HEIGHT)
+  )
+})
+
+// Keep an element of the given size fully inside the desktop area
+const clampToDesktop = (left, top, width, height) => ({
+  left: Math.max(0, Math.min(left, viewportWidth.value - width)),
+  top: Math.max(0, Math.min(top, desktopHeight.value - height))
+})
+
+const desktopImageStyle = computed(() => {
+  const width = DESKTOP_IMAGE.spanCols * cellWidth.value
+  const height = DESKTOP_IMAGE.spanRows * cellHeight.value
+  const px = clampToDesktop(GRID_OFFSET_X + (DESKTOP_IMAGE.col - 1) * cellWidth.value, GRID_OFFSET_Y + (DESKTOP_IMAGE.row - 1) * cellHeight.value, width, height)
   return {
     position: 'absolute',
     left: px.left + 'px',
     top: px.top + 'px',
-    width: DESKTOP_IMAGE.spanCols * CELL_SIZE + 'px',
-    height: DESKTOP_IMAGE.spanRows * CELL_SIZE + 'px',
+    width: width + 'px',
+    height: height + 'px',
     pointerEvents: 'none'
   }
-})()
+})
 
 const gridToPixel = (col, row) => ({
-  left: GRID_OFFSET_X + (col - 1) * CELL_SIZE,
-  top: GRID_OFFSET_Y + (row - 1) * CELL_SIZE
+  left: GRID_OFFSET_X + (col - 1) * cellWidth.value,
+  top: GRID_OFFSET_Y + (row - 1) * cellHeight.value
 })
 
 const pixelToGrid = (left, top) => ({
-  col: Math.max(1, Math.round((left - GRID_OFFSET_X) / CELL_SIZE) + 1),
-  row: Math.max(1, Math.round((top - GRID_OFFSET_Y) / CELL_SIZE) + 1)
+  col: Math.max(1, Math.round((left - GRID_OFFSET_X) / cellWidth.value) + 1),
+  row: Math.max(1, Math.round((top - GRID_OFFSET_Y) / cellHeight.value) + 1)
+})
+
+// Number of grid cells where an icon is fully visible
+const gridBounds = computed(() => ({
+  maxCol: Math.max(1, Math.floor((viewportWidth.value - GRID_OFFSET_X - ICON_WIDTH) / cellWidth.value) + 1),
+  maxRow: Math.max(1, Math.floor((desktopHeight.value - GRID_OFFSET_Y - ICON_HEIGHT) / cellHeight.value) + 1)
+}))
+
+// Grid cells covered by the (possibly clamped) desktop image
+const imageCells = computed(() => {
+  const start = pixelToGrid(parseFloat(desktopImageStyle.value.left), parseFloat(desktopImageStyle.value.top))
+  const cells = new Set()
+  for (let c = start.col; c < start.col + DESKTOP_IMAGE.spanCols; c++) {
+    for (let r = start.row; r < start.row + DESKTOP_IMAGE.spanRows; r++) cells.add(`${c},${r}`)
+  }
+  return cells
 })
 
 // --- Runtime icon grid positions (not persisted, reset on reload) ---
-// Each entry: { col, row } — converted to pixels for rendering
+// Each entry: { col, row } — the icon's preferred cell
 const iconGridPos = reactive({})
 
 watchEffect(() => {
@@ -77,8 +141,49 @@ watchEffect(() => {
   })
 })
 
+// Where each icon is actually shown. Icons whose preferred cell is off-screen (small
+// viewport) are moved to the nearest free visible cell instead of overlapping others.
+const displayGridPos = computed(() => {
+  const { maxCol, maxRow } = gridBounds.value
+  const taken = new Set(imageCells.value)
+  const result = {}
+  const overflow = []
+
+  Object.entries(iconGridPos).forEach(([id, pos]) => {
+    const key = `${pos.col},${pos.row}`
+    if (pos.col <= maxCol && pos.row <= maxRow && !taken.has(key)) {
+      taken.add(key)
+      result[id] = pos
+    } else {
+      overflow.push([id, pos])
+    }
+  })
+
+  // Place overflowing icons in reading order so their relative arrangement is kept
+  overflow.sort(([, a], [, b]) => a.row - b.row || a.col - b.col)
+  overflow.forEach(([id, pos]) => {
+    let best = null
+    let bestDist = Infinity
+    for (let c = 1; c <= maxCol; c++) {
+      for (let r = 1; r <= maxRow; r++) {
+        if (taken.has(`${c},${r}`)) continue
+        const dist = (c - pos.col) ** 2 + (r - pos.row) ** 2
+        if (dist < bestDist) {
+          bestDist = dist
+          best = { col: c, row: r }
+        }
+      }
+    }
+    // No free cell at all: fall back to the preferred cell (clamped when rendered)
+    result[id] = best ?? pos
+    if (best) taken.add(`${best.col},${best.row}`)
+  })
+
+  return result
+})
+
 const getIconStyle = (entity) => {
-  const pos = iconGridPos[entity.id]
+  const pos = displayGridPos.value[entity.id]
   if (!pos) return { position: 'absolute', top: '20px', left: '20px' }
 
   // During drag, use live pixel position for smooth movement
@@ -90,7 +195,8 @@ const getIconStyle = (entity) => {
     }
   }
 
-  const px = gridToPixel(pos.col, pos.row)
+  const grid = gridToPixel(pos.col, pos.row)
+  const px = clampToDesktop(grid.left, grid.top, ICON_WIDTH, ICON_HEIGHT)
   return {
     position: 'absolute',
     top: px.top + 'px',
@@ -111,7 +217,8 @@ const dragLivePos = ref(null) // live pixel position during drag
 const startDrag = (event, entity) => {
   if (event.button !== 0) return
 
-  const startPx = gridToPixel(iconGridPos[entity.id]?.col ?? 1, iconGridPos[entity.id]?.row ?? 1)
+  const grid = gridToPixel(displayGridPos.value[entity.id]?.col ?? 1, displayGridPos.value[entity.id]?.row ?? 1)
+  const startPx = clampToDesktop(grid.left, grid.top, ICON_WIDTH, ICON_HEIGHT)
 
   dragEntityId.value = entity.id
   dragStartMouseX.value = event.clientX
@@ -137,15 +244,7 @@ const onDrag = (event) => {
   hasDragged.value = true
 
   // Clamp live position to desktop bounds
-  const desktopWidth = window.innerWidth
-  const desktopHeight = window.innerHeight - 32 // taskbar height
-  const iconWidth = 80
-  const iconHeight = 90
-
-  const newLeft = Math.min(Math.max(0, dragStartPixelLeft.value + deltaX), desktopWidth - iconWidth)
-  const newTop = Math.min(Math.max(0, dragStartPixelTop.value + deltaY), desktopHeight - iconHeight)
-
-  dragLivePos.value = { top: newTop, left: newLeft }
+  dragLivePos.value = clampToDesktop(dragStartPixelLeft.value + deltaX, dragStartPixelTop.value + deltaY, ICON_WIDTH, ICON_HEIGHT)
 }
 
 const stopDrag = () => {
@@ -157,20 +256,15 @@ const stopDrag = () => {
     const snapped = pixelToGrid(dragLivePos.value.left, dragLivePos.value.top)
 
     // Clamp to max grid size based on desktop dimensions
-    const maxCol = Math.max(1, Math.floor((window.innerWidth - GRID_OFFSET_X) / CELL_SIZE))
-    const maxRow = Math.max(1, Math.floor((window.innerHeight - 32 - GRID_OFFSET_Y) / CELL_SIZE))
+    const { maxCol, maxRow } = gridBounds.value
     snapped.col = Math.min(snapped.col, maxCol)
     snapped.row = Math.min(snapped.row, maxRow)
 
     // Prevent overlap: only move if no other icon occupies the target cell
-    const isOccupied = Object.entries(iconGridPos).some(([id, pos]) => id !== dragEntityId.value && pos.col === snapped.col && pos.row === snapped.row)
+    const isOccupied = Object.entries(displayGridPos.value).some(([id, pos]) => id !== dragEntityId.value && pos.col === snapped.col && pos.row === snapped.row)
 
     // Also check if target cell overlaps with the static desktop image
-    const isOnImage =
-      snapped.col >= DESKTOP_IMAGE.col &&
-      snapped.col < DESKTOP_IMAGE.col + DESKTOP_IMAGE.spanCols &&
-      snapped.row >= DESKTOP_IMAGE.row &&
-      snapped.row < DESKTOP_IMAGE.row + DESKTOP_IMAGE.spanRows
+    const isOnImage = imageCells.value.has(`${snapped.col},${snapped.row}`)
 
     if (!isOccupied && !isOnImage) {
       iconGridPos[dragEntityId.value] = snapped
@@ -232,6 +326,7 @@ window.addEventListener('click', onWindowClick)
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', onWindowClick)
+  window.removeEventListener('resize', onResize)
   document.removeEventListener('mousemove', onDrag)
   document.removeEventListener('mouseup', stopDrag)
 })
